@@ -3,10 +3,11 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem};
+use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::app::App;
+use crate::installed::InstalledState;
 use crate::search::HighlightedHit;
 use crate::theme::Theme;
 
@@ -21,6 +22,8 @@ pub fn draw(f: &mut Frame, app: &mut App, th: &Theme, area: Rect) {
             " results {}",
             if app.search_pending() {
                 "(Searching · previous results)".to_string()
+            } else if app.installed_only {
+                format!("({} · installed only · i shows all)", app.results.len())
             } else if app.query.is_empty() {
                 "(hubs first · type to search)".to_string()
             } else {
@@ -30,6 +33,19 @@ pub fn draw(f: &mut Frame, app: &mut App, th: &Theme, area: Rect) {
     let inner = block.inner(area);
     f.render_widget(block.clone(), area);
     if inner.height < 2 {
+        return;
+    }
+    if app.installed_only && app.results.is_empty() && !app.search_pending() {
+        let text = match app.profile_view.as_ref().and_then(|view| view.error()) {
+            Some(error) => format!("Installed packages are unknown: {}.", error.message()),
+            None => "No installed package matches. Press i to show all packages.".to_string(),
+        };
+        f.render_widget(
+            Paragraph::new(text)
+                .style(Style::default().fg(th.muted))
+                .wrap(Wrap { trim: true }),
+            inner,
+        );
         return;
     }
     let viewport = inner.height as usize - 1;
@@ -90,6 +106,12 @@ fn render_hit(app: &App, th: &Theme, hit: &HighlightedHit) -> Line<'static> {
             Style::default().fg(th.muted),
         ));
     }
+    if let Some(mark) = installed_mark(app, p) {
+        spans.push(Span::styled(
+            format!(" {mark}"),
+            Style::default().fg(th.accent2),
+        ));
+    }
     // License chip.
     if let Some(lic) = p.licenses.first() {
         let extra = p.licenses.len().saturating_sub(1);
@@ -116,6 +138,24 @@ fn render_hit(app: &App, th: &Theme, hit: &HighlightedHit) -> Line<'static> {
         push_highlighted(&mut spans, &synopsis, &hit.synopsis_ranges, th.matched);
     }
     Line::from(spans)
+}
+
+/// `✓` installed, `✓1.2` installed at another version, `✓?` exact object unknown.
+fn installed_mark(app: &App, package: &crate::index::Package) -> Option<String> {
+    let view = app.profile_view.as_ref()?;
+    match view.state(package) {
+        InstalledState::Unknown | InstalledState::NotInstalled => None,
+        InstalledState::Installed => Some("✓".into()),
+        InstalledState::Ambiguous => Some("✓?".into()),
+        InstalledState::OtherVersion => {
+            let versions: Vec<_> = view
+                .versions(package)
+                .iter()
+                .map(|v| v.version.as_str())
+                .collect();
+            Some(format!("✓{}", versions.join(",")))
+        }
+    }
 }
 
 /// Render a string, highlighting the given char-offset ranges.

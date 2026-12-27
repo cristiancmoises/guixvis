@@ -24,8 +24,9 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::graph::{project, Dir, NODE_BUDGET};
-use crate::index::Index;
+use crate::index::{Index, Package};
 use crate::indexer::{self, Cancel, IndexEvent};
+use crate::installed::{ProfileReader, ProfileView};
 use crate::search::SearchEngine;
 
 const INDEX_HTML: &str = include_str!("../../web/index.html");
@@ -55,6 +56,7 @@ struct StateInner {
 pub struct AppState {
     inner: RwLock<StateInner>,
     semaphore: Arc<tokio::sync::Semaphore>,
+    profile: ProfileReader,
     _cancel: Cancel,
 }
 
@@ -74,6 +76,7 @@ impl AppState {
                 phase: WebPhase::Loading { done: 0, total: 0 },
             }),
             semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            profile: ProfileReader::default_profile(),
             _cancel: Arc::clone(&cancel),
         });
         let (tx, rx) = std::sync::mpsc::channel();
@@ -95,8 +98,17 @@ impl AppState {
         Some((index, engine, guard.generation))
     }
 
-    /// Build a state around an existing index (tests).
+    /// Build a state around an existing index, without a profile (tests).
     pub fn with_index(index: Index) -> Arc<AppState> {
+        Self::ready(index, ProfileReader::none())
+    }
+
+    /// Build a state around an existing index and profile directory (tests).
+    pub fn with_index_and_profile(index: Index, profile: std::path::PathBuf) -> Arc<AppState> {
+        Self::ready(index, ProfileReader::at(profile))
+    }
+
+    fn ready(index: Index, profile: ProfileReader) -> Arc<AppState> {
         let engine = Arc::new(SearchEngine::new(&index));
         Arc::new(AppState {
             inner: RwLock::new(StateInner {
@@ -106,6 +118,7 @@ impl AppState {
                 phase: WebPhase::Ready,
             }),
             semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            profile,
             _cancel: Arc::new(Default::default()),
         })
     }
@@ -501,12 +514,43 @@ struct Health {
     diagnostics_count: usize,
     origin_verified: bool,
     origin: Option<crate::model::GuixOrigin>,
+    /// Absent until an index is available to match the profile against.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    profile: Option<serde_json::Value>,
     #[serde(flatten)]
     phase: serde_json::Value,
 }
 
+/// What is known about the default profile. Paths are never included.
+fn profile_json(view: &ProfileView) -> serde_json::Value {
+    match view.error() {
+        None => json!({
+            "known": true, "entries": view.entry_count(), "unindexed": view.unindexed()
+        }),
+        Some(e) => json!({ "known": false, "reason": e.code(), "message": e.message() }),
+    }
+}
+
+fn installed_json(view: &ProfileView, package: &Package) -> serde_json::Value {
+    let versions: Vec<_> = view
+        .versions(package)
+        .iter()
+        .map(|v| json!({ "version": v.version, "outputs": v.outputs }))
+        .collect();
+    json!({ "state": view.state(package).code(), "versions": versions })
+}
+
 async fn health(State(state): State<Arc<AppState>>) -> Response {
     let snap = state.snapshot();
+    let profile = match &snap {
+        Some((index, _, _)) => {
+            let (state, index) = (Arc::clone(&state), Arc::clone(index));
+            tokio::task::spawn_blocking(move || profile_json(&state.profile.view(&index)))
+                .await
+                .ok()
+        }
+        None => None,
+    };
     let snapshot = snap
         .as_ref()
         .map(|(index, _, _)| index.snapshot_id().to_string());
@@ -539,6 +583,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
         diagnostics_count,
         origin_verified,
         origin,
+        profile,
         phase: serde_json::Value::Object(phase_obj),
     };
     (StatusCode::OK, Json(health)).into_response()
@@ -548,6 +593,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
 struct SearchParams {
     q: Option<String>,
     limit: Option<usize>,
+    installed: Option<String>,
 }
 
 async fn search(
@@ -563,6 +609,15 @@ async fn search(
         ));
     }
     let limit = params.limit.unwrap_or(50).clamp(1, 500);
+    let installed_only = match params.installed.as_deref() {
+        None | Some("0" | "false") => false,
+        Some("1" | "true") => true,
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "invalid installed filter (use 1 or 0)".into(),
+            ))
+        }
+    };
     let Some((index, engine, generation)) = state.snapshot() else {
         return Err(ApiError::Unavailable("index is still building".into()));
     };
@@ -572,9 +627,16 @@ async fn search(
         .try_acquire_owned()
         .map_err(|_| ApiError::Unavailable("server is busy; retry shortly".into()))?;
     let index_for_items = Arc::clone(&index);
-    let hits = tokio::task::spawn_blocking(move || {
+    let (hits, view) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        engine.search(&index, &q, limit + 1)
+        let view = state.profile.view(&index);
+        let hits = match (installed_only, view.installed_ids()) {
+            (false, _) => engine.search(&index, &q, limit + 1),
+            (true, Some(ids)) => engine.search_in(&index, &q, limit + 1, Some(ids)),
+            // The response says the profile is unknown; no match is implied.
+            (true, None) => Vec::new(),
+        };
+        (hits, view)
     })
     .await
     .map_err(|_| ApiError::Unavailable("search task failed".into()))?;
@@ -595,6 +657,7 @@ async fn search(
                 "nameMatch": h.hit.name_match,
                 "name_spans": h.name_ranges,
                 "synopsis_spans": h.synopsis_ranges,
+                "installed": installed_json(&view, p),
             })
         })
         .collect();
@@ -605,6 +668,8 @@ async fn search(
             "snapshot":index_for_items.snapshot_id(), "complete":index_for_items.is_complete(),
             "diagnostics_count":index_for_items.diagnostics.len(),
             "capped": capped,
+            "installed_only": installed_only,
+            "profile": profile_json(&view),
             "items": items,
         })),
     )
@@ -682,6 +747,7 @@ async fn package(
         let _permit = permit;
         let id=resolve_root(&index,&name,&exact)?;
         let p = &index.packages[id as usize];
+        let view = state.profile.view(&index);
         let mut dependency_kinds = std::collections::HashMap::<u32, u8>::with_capacity(p.relation_count());
         for (dep, kind) in p.typed_deps() {
             *dependency_kinds.entry(dep).or_default() |= 1 << kind as u8;
@@ -726,6 +792,7 @@ async fn package(
             "origin":index.origin,
             "command_safe":p.catalog && index.packages.iter().filter(|candidate| candidate.catalog && candidate.name==p.name && candidate.version==p.version).count()==1,
             "relations_count":p.relation_count(),
+            "installed":installed_json(&view, p),"profile":profile_json(&view),
             "name": p.name.as_ref(),
             "version": p.version.as_ref(),
             "synopsis": p.synopsis.as_ref(),
@@ -942,6 +1009,7 @@ mod loading_tests {
                 phase: WebPhase::Loading { done: 0, total: 0 },
             }),
             semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            profile: ProfileReader::none(),
             _cancel: Arc::new(Default::default()),
         });
         let api = router(state);

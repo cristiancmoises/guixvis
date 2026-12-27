@@ -6,12 +6,11 @@ package, see everything **related** to it, with fast fuzzy search and a
 polished, keyboard-first interface.
 
 [Português brasileiro](README.pt-BR.md) · [User guide](docs/usage.md) ·
-[Changes in 0.10.0](docs/releases/0.10.0.md) · [Security](SECURITY.md)
+[Changes in 0.11.0](docs/releases/0.11.0.md) · [Security](SECURITY.md)
 
-Version 0.10.0 brings graph browsing into Emacs itself. Search results make
-same-name variants easier to tell apart, and old requests cannot replace a
-new view. Follow dependencies or dependents, filter the current graph, and
-return to the previous package without leaving the editor.
+Version 0.11.0 shows which packages you already have. The terminal, browser and
+Emacs views mark what is in your default Guix profile, show the installed
+version and outputs, and can list installed packages only.
 
 ## A note from the author
 
@@ -31,6 +30,9 @@ whatever does not suit you.
   list answers questions instead of just ranking names.
 - **Package details** — version, description, licenses, homepage, and the
   source location (`gnu/packages/emacs.scm:591`).
+- **Installed packages** — marks, installed versions and outputs, and an
+  installed-only filter, read from your default Guix profile. If the profile
+  cannot be read, Guixvis says so instead of reporting "not installed".
 - **Dependencies and reverse dependencies** — expandable trees plus local
   name/version filters over all reachable package objects. Ordinary (`I`),
   propagated (`P`), and native (`N`) inputs are included.
@@ -51,9 +53,11 @@ whatever does not suit you.
 
 ## Screenshots
 
-Captured from the 0.10.0 candidate running locally, using the real Guix index.
+The package lists were captured from the 0.11.0 candidate with the real Guix
+index and an example profile. The graphs are from 0.10.0; those views have not
+changed.
 
-![Guixvis 0.10 terminal search and package details](assets/guixvis-tui-overview-0.10.0.png)
+![Guixvis 0.11 terminal list of installed packages](assets/guixvis-tui-installed-0.11.0.png)
 
 ![Guixvis 0.10 one-hop terminal graph beside its package list](assets/guixvis-tui-graph-0.10.0.png)
 
@@ -75,7 +79,8 @@ itself.
 
 Use **Packages** in the toolbar to keep the search results on screen. Each row
 shows the version, synopsis, license, and dependency counts. The list displays
-up to 100 ranked results; narrow the query when it reaches that limit. Switch
+up to 100 ranked results; narrow the query when it reaches that limit. Tick
+**Installed only** to list what is in your default Guix profile. Switch
 back to **Graph** whenever you want to follow the connections.
 
 Choose **Bubbles** or **Rectangles** under Graph style. The choice persists in
@@ -84,6 +89,8 @@ that fit; rectangles put a name inside each shape, shortening long names.
 Hover a node or select it with the keyboard to inspect it. Drag with the
 primary mouse button to move a node, drag the background to pan, scroll to
 zoom, or pinch to zoom on touch screens. These gestures do not follow a package.
+
+![Guixvis 0.11 web list of installed packages](assets/guixvis-web-installed-0.11.0.png)
 
 ![Guixvis 0.10 web graph with bubbles](assets/guixvis-web-bubbles-0.10.0.png)
 
@@ -156,15 +163,15 @@ Once published, download the archive and `SHA256SUMS` from the
 
 ```sh
 sha256sum -c SHA256SUMS
-zupt test    guixvis-0.10.0.zupt    # verify archive integrity
-zupt list    guixvis-0.10.0.zupt    # inspect paths before extracting
-zupt extract guixvis-0.10.0.zupt    # creates ./guixvis-0.10.0/
+zupt test    guixvis-0.11.0.zupt    # verify archive integrity
+zupt list    guixvis-0.11.0.zupt    # inspect paths before extracting
+zupt extract guixvis-0.11.0.zupt    # creates ./guixvis-0.11.0/
 ```
 
 Then build it the normal way:
 
 ```sh
-cd guixvis-0.10.0
+cd guixvis-0.11.0
 cargo build --locked --release --features web
 ```
 
@@ -185,7 +192,8 @@ an asynchronous results table or `M-x guixvis-package` to look up a name.
 Press `RET` for details or `v` for the native graph. In that graph, `RET`
 follows a package, `l` goes back, `d` switches dependencies/dependents, `+`/`-`
 change depth and `/` filters the displayed nodes. `g` refreshes, `s` searches
-the catalog and `w` copies a Guix command. No package commands run automatically.
+the catalog and `w` copies a Guix command. In the results table, `i` switches
+between installed packages and all packages. No package commands run automatically.
 
 ```elisp
 ;; Default Guix profile; for a source checkout, use its elisp directory.
@@ -199,7 +207,7 @@ the catalog and `w` copies a Guix command. No package commands run automatically
 opens the local website. Set `guixvis-web-url` if you use a different local
 port. See the [Emacs guide](docs/usage.md#emacs) for the available settings.
 
-![Guixvis 0.10 native Emacs search with package variants](assets/guixvis-emacs-search-0.10.0.png)
+![Guixvis 0.11 Emacs table of installed packages](assets/guixvis-emacs-installed-0.11.0.png)
 
 ![Guixvis 0.10 native Emacs dependency graph](assets/guixvis-emacs-graph-0.10.0.png)
 
@@ -232,6 +240,7 @@ character is input there, including command letters and digits. `Enter` or
 | `F1` / `Ctrl+C` | help / quit in either mode |
 | `/` | enter Search from Navigate |
 | `1`–`4`, `d` / `r` / `v` | choose a tab in Navigate |
+| `i` | installed packages only / all packages, on Overview in Navigate |
 | `Enter` | expand a tree row or follow a graph node in Navigate |
 | `Esc` | in Navigate: clear the local filter first, then return through graph history |
 | `+` / `−` | graph depth, 1–8, in Navigate |
@@ -281,6 +290,10 @@ can lose Guix channel extensions. Cache origin includes that invocation path,
 the system, and sorted channel names/commits. If origin cannot be verified,
 or `GUIX_PACKAGE_PATH` supplies mutable local modules, the UI says so.
 Package IDs are meaningful only together with their snapshot token.
+
+Installed state comes from the manifest of `~/.guix-profile`, matched by name
+and version. It is read separately from the index and never stored in the cache.
+The system profile, Guix Home and other profiles are not included.
 
 ## Reading the graph
 
@@ -368,7 +381,8 @@ cargo test --release --test live_guix_tests real_index_search_latency -- --ignor
 
 Layout: `src/index.rs` (in-memory index + BFS), `src/search.rs` (nucleo
 fuzzy search worker), `src/indexer.rs` (`guix repl` subprocess), `src/cache.rs`
-(binary snapshot), `src/graph.rs` (graph extraction + layout), `src/app.rs`
+(binary snapshot), `src/graph.rs` (graph extraction + layout), `src/installed.rs`
+(default profile reader), `src/app.rs`
 (state + keys), `src/ui/*` (rendering), `data/guix-index.scm` (Guile indexer).
 
 ## Troubleshooting

@@ -63,6 +63,7 @@
     browser: $("#package-browser"),
     packageList: $("#package-list"),
     browseStatus: $("#browse-status"),
+    installedOnly: $("#installed-only"),
     tooltip: (() => {
       let t = $("#tooltip");
       if (!t) {
@@ -387,6 +388,8 @@
     }
     el.append(head);
     if (d.id != null) el.append(mk("p", "meta", `ID ${d.id} · ${d.catalog ? "catalog" : "private dependency"}`));
+    const installed = installedDetail(d);
+    if (installed) el.append(mk("p", "meta installed", installed));
     if (d.complete === false) el.append(mk("p", "meta", `Incomplete index: ${d.diagnostics_count} extraction diagnostics.`));
     if (d.origin) {
       const o = d.origin;
@@ -510,6 +513,28 @@
     markCurrentPackage();
   }
 
+  /* The API reports a state per package; servers before 0.11 omit it. */
+  function installedMark(item) {
+    const versions = (item.installed?.versions || []).map((v) => v.version).join(", ");
+    return {
+      installed: "Installed",
+      "other-version": `Installed ${versions}`,
+      ambiguous: "Installed, variant unknown",
+    }[item.installed?.state];
+  }
+
+  function installedDetail(d) {
+    const versions = (d.installed?.versions || [])
+      .map((v) => `${v.version} (${v.outputs.join(", ")})`).join(" · ");
+    return {
+      installed: `Installed: ${versions}`,
+      "other-version": `Installed: ${versions}; the index has ${d.version}`,
+      ambiguous: `Installed: ${versions}; several variants match, the exact one is unknown`,
+      "not-installed": "Installed: no",
+      unknown: `Installed: unknown, ${d.profile?.message || "the profile could not be read"}`,
+    }[d.installed?.state];
+  }
+
   function showSidebar() {
     els.sidebar.classList.add("open");
     els.sidebar.inert = false;
@@ -586,6 +611,10 @@
   let searchAbort = null;
   let searchRequest = 0;
   let searchedQuery = null;
+  let searchedInstalled = false;
+
+  /* The filter belongs to the package list, where its checkbox is visible. */
+  const wantInstalled = () => !els.browser.hidden && !!els.installedOnly.checked;
 
   function hideResults() {
     els.results.hidden = true;
@@ -606,12 +635,28 @@
     }
   }
 
+  function browseSummary(data, q, count) {
+    const only = data.installed_only || searchedInstalled;
+    const matching = q ? ` matching “${q}”` : "";
+    const capped = data.capped ? " Refine your search to see more." : "";
+    if (only && data.profile?.known === false) {
+      return `Installed packages are unknown: ${data.profile.message}.`;
+    }
+    if (!count) {
+      return only
+        ? `No installed package matches${q ? ` “${q}”` : ""}. Clear “Installed only” to see all packages.`
+        : `No packages match “${q}”. Try another name or description.`;
+    }
+    if (!only) return `${count}${data.capped ? "+" : ""} packages${matching}.${capped}`;
+    const missing = data.profile?.unindexed || 0;
+    return `${count}${data.capped ? "+" : ""} installed ${count === 1 ? "package" : "packages"}${matching}.${capped}` +
+      (missing ? ` ${missing} more ${missing === 1 ? "is" : "are"} not in this index.` : "");
+  }
+
   function renderPackageList(data, q) {
     els.packageList.replaceChildren();
     const count = data.items.length;
-    els.browseStatus.textContent = count
-      ? `${count}${data.capped ? "+" : ""} packages${q ? ` matching “${q}”` : ""}.${data.capped ? " Refine your search to see more." : ""}`
-      : `No packages match “${q}”. Try another name or description.`;
+    els.browseStatus.textContent = browseSummary(data, q, count);
     for (const item of data.items) {
       const li = document.createElement("li");
       const button = document.createElement("button");
@@ -624,6 +669,13 @@
       version.className = "r-ver";
       version.textContent = item.version || "";
       heading.append(name, version);
+      const mark = installedMark(item);
+      if (mark) {
+        const chip = document.createElement("span");
+        chip.className = "r-inst";
+        chip.textContent = mark;
+        heading.append(chip);
+      }
       const synopsis = spanWithMarks(item.synopsis || "No description available.", item.synopsis_spans);
       synopsis.className = "package-synopsis";
       const meta = document.createElement("span");
@@ -646,8 +698,15 @@
     els.viewBtn.title = show ? "Show dependency graph" : "Show package results";
     hideResults();
     closeSidebar();
-    if (show && searchedQuery === null) runSearch(els.search.value.trim(), false);
+    if (show && (searchedQuery === null || searchedInstalled !== wantInstalled())) {
+      runSearch(els.search.value.trim(), false);
+    }
     if (!show) requestGraphFrame();
+  });
+
+  els.installedOnly.addEventListener("change", () => {
+    clearTimeout(searchTimer);
+    runSearch(els.search.value.trim(), false);
   });
 
   els.search.addEventListener("input", () => {
@@ -670,11 +729,14 @@
     searchAbort = new AbortController();
     const signal = searchAbort.signal;
     const request = ++searchRequest;
+    const installed = wantInstalled();
     els.browseStatus.textContent = "Searching packages…";
     try {
-      const data = await api.get(`/api/v1/search?q=${encodeURIComponent(q)}&limit=100`, signal);
+      const data = await api.get(
+        `/api/v1/search?q=${encodeURIComponent(q)}&limit=100${installed ? "&installed=1" : ""}`, signal);
       if (signal.aborted || request !== searchRequest) return;
       searchedQuery = q;
+      searchedInstalled = installed;
       searchItems = data.items.slice(0, 20);
       searchIndex = 0;
       renderPackageList(data, q);
@@ -713,6 +775,13 @@
           v.className = "r-ver";
           v.textContent = item.version;
           li.append(v);
+        }
+        const mark = installedMark(item);
+        if (mark) {
+          const chip = document.createElement("span");
+          chip.className = "r-inst";
+          chip.textContent = mark;
+          li.append(chip);
         }
         if (item.license) {
           const l = document.createElement("span");
@@ -785,7 +854,8 @@
   });
 
   els.search.addEventListener("focus", () => {
-    if (searchItems.length && els.search.value.trim() === searchedQuery && els.browser.hidden) renderResults();
+    if (searchItems.length && els.search.value.trim() === searchedQuery &&
+        !searchedInstalled && els.browser.hidden) renderResults();
   });
 
   document.addEventListener("click", (ev) => {

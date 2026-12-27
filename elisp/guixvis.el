@@ -3,7 +3,7 @@
 ;; Copyright © 2026 Cristian Cezar Moisés <cristiancmoises@users.noreply.github.com>
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
-;; Version: 0.10.0
+;; Version: 0.11.0
 ;; Package-Requires: ((emacs "27.1"))
 
 ;;; Commentary:
@@ -81,7 +81,11 @@ Credentials, paths, queries, and fragments are not accepted."
 (defvar guixvis-search-history nil
   "Minibuffer history for native package searches.")
 
+(defvar guixvis--response-limit (* 8 1024 1024)
+  "Largest response, in bytes including headers, read from the service.")
+
 (defvar-local guixvis--query "")
+(defvar-local guixvis--installed-only nil)
 (defvar-local guixvis--package-name nil)
 (defvar-local guixvis--package-id nil)
 (defvar-local guixvis--snapshot nil)
@@ -195,14 +199,49 @@ When SINGLE-LINE is non-nil, replace newlines and tabs with spaces."
     (error "%s" (guixvis--connection-help "Cannot reach the local service")))
    ((not (eq url-http-response-status 200))
     (error "Local service returned HTTP %s" url-http-response-status)))
-  (unless (and (bound-and-true-p url-http-end-of-headers)
-               (<= (buffer-size) (* 8 1024 1024)))
-    (error "Invalid or oversized response from the local service"))
+  (unless (bound-and-true-p url-http-end-of-headers)
+    (error "Invalid response from the local service"))
+  (when-let* ((problem (guixvis--response-problem)))
+    (error "%s" problem))
   (goto-char url-http-end-of-headers)
   (condition-case nil
       (json-parse-buffer :object-type 'alist :array-type 'list
                          :null-object nil :false-object nil)
     (error (error "The local service returned invalid JSON"))))
+
+(defun guixvis--response-problem ()
+  "Return why the partial response in this buffer must be refused, or nil."
+  (cond
+   ((> (buffer-size) guixvis--response-limit)
+    (format "Response from the local service is too large (over %s); narrow the request"
+            (file-size-human-readable guixvis--response-limit)))
+   ;; Emacs would inflate the body after this limit had been checked.
+   ((save-excursion
+      (goto-char (point-min))
+      (let ((case-fold-search t)
+            (end (save-excursion (re-search-forward "\r?\n\r?\n" nil t))))
+        (re-search-forward "^content-encoding:[ \t]*[^ \t\r\n]" end t)))
+    "The local service sent a compressed response that was not requested")))
+
+(defun guixvis--bound-response (request)
+  "Stop REQUEST as soon as its unfinished response must be refused.
+The check belongs to the response buffer, because `url-http' can replace the
+connection of a request that is still running."
+  (add-hook
+   'after-change-functions
+   (lambda (&rest _)
+     (unless (guixvis--request-state-done request)
+       (when-let* ((problem (guixvis--response-problem)))
+         (setf (guixvis--request-state-done request) t)
+         (when-let* ((process (get-buffer-process (current-buffer))))
+           (set-process-sentinel process #'ignore)
+           (delete-process process))
+         ;; `url-http' is still working in this buffer; release it afterwards.
+         (run-at-time 0 nil
+                      (lambda ()
+                        (guixvis--dispose-request request)
+                        (funcall (guixvis--request-state-failure request) problem))))))
+   nil t))
 
 (defun guixvis--request (path success failure)
   "Fetch API PATH asynchronously and call SUCCESS or FAILURE.
@@ -214,6 +253,7 @@ Requests bypass proxies, omit cookies, and do not follow redirects."
         (url-request-extra-headers '(("Accept" . "application/json")))
         (url-request-method "GET")
         (url-request-data nil)
+        (url-mime-encoding-string "identity")
         (url-max-redirections 0))
     (unless (and (numberp guixvis-request-timeout)
                  (> guixvis-request-timeout 0))
@@ -242,7 +282,8 @@ Requests bypass proxies, omit cookies, and do not follow redirects."
           (unless (guixvis--request-state-done request)
             (with-current-buffer buffer
               ;; URL parsing happens later, outside the dynamic bindings above.
-              (setq-local url-max-redirections 0))
+              (setq-local url-max-redirections 0)
+              (guixvis--bound-response request))
             (setf (guixvis--request-state-timer request)
                   (run-at-time
                    guixvis-request-timeout nil
@@ -348,6 +389,7 @@ Start it first with \"guixvis web\"; see `guixvis-web-url'."
     (define-key map (kbd "v") #'guixvis-graph-at-point)
     (define-key map (kbd "s") #'guixvis-search)
     (define-key map (kbd "/") #'guixvis-search)
+    (define-key map (kbd "i") #'guixvis-toggle-installed)
     (define-key map (kbd "w") #'guixvis-copy-command)
     (define-key map (kbd "b") #'guixvis-web)
     map)
@@ -355,12 +397,14 @@ Start it first with \"guixvis web\"; see `guixvis-web-url'."
 
 (define-derived-mode guixvis-search-mode tabulated-list-mode "Guixvis"
   "Browse Guix packages asynchronously through the local service.
-RET shows details, v opens a graph, s searches, g refreshes, w copies a command."
+RET shows details, v opens a graph, s searches, i shows installed packages
+only, g refreshes, w copies a command."
   (setq tabulated-list-format
         [("Package" 26 t) ("Version" 16 t)
          ("Deps" 6 guixvis--sort-dependencies :right-align t)
          ("Used by" 8 guixvis--sort-dependents :right-align t)
          ("Variant" 22 t)
+         ("Installed" 14 t)
          ("Synopsis" 0 t)])
   (setq tabulated-list-padding 2
         tabulated-list-sort-key nil)
@@ -377,6 +421,63 @@ RET shows details, v opens a graph, s searches, g refreshes, w copies a command.
   "Compare the dependent counts of table entries A and B."
   (< (string-to-number (aref (cadr a) 3))
      (string-to-number (aref (cadr b) 3))))
+
+(defun guixvis--installed (data)
+  "Return DATA's validated installed state as (STATE . VERSIONS), or nil.
+Services before Guixvis 0.11 do not report one."
+  (when (assq 'installed data)
+    (let* ((installed (alist-get 'installed data))
+           (valid (and (proper-list-p installed) (cl-every #'consp installed)))
+           (state (and valid (alist-get 'state installed)))
+           (versions (and valid (alist-get 'versions installed))))
+      (unless (and (member state '("installed" "other-version" "ambiguous"
+                                   "not-installed" "unknown"))
+                   (proper-list-p versions)
+                   (cl-every (lambda (entry)
+                               (and (proper-list-p entry) (cl-every #'consp entry)
+                                    (stringp (alist-get 'version entry))
+                                    (proper-list-p (alist-get 'outputs entry))
+                                    (cl-every #'stringp (alist-get 'outputs entry))))
+                             versions))
+        (error "Invalid installed state from the local service"))
+      (cons state versions))))
+
+(defun guixvis--installed-column (item)
+  "Return the installed column for search ITEM."
+  (pcase (guixvis--installed item)
+    ('nil "")
+    (`("installed" . ,_) "yes")
+    (`("ambiguous" . ,_) "yes, variant?")
+    (`("other-version" . ,versions)
+     (guixvis--clean-text
+      (mapconcat (lambda (entry) (alist-get 'version entry)) versions ", ") t))
+    (`("not-installed" . ,_) "no")
+    (_ "unknown")))
+
+(defun guixvis--installed-description (data)
+  "Describe the installed state in package DATA, or return nil."
+  (when-let* ((installed (guixvis--installed data)))
+    (let ((versions (mapconcat
+                     (lambda (entry)
+                       (format "%s (%s)" (alist-get 'version entry)
+                               (string-join (alist-get 'outputs entry) ", ")))
+                     (cdr installed) " · ")))
+      (guixvis--clean-text
+       (pcase (car installed)
+         ("installed" versions)
+         ("other-version"
+          (format "%s; the index has %s" versions (alist-get 'version data)))
+         ("ambiguous"
+          (concat versions "; several variants match, the exact one is unknown"))
+         ("not-installed" "no")
+         (_ (concat "unknown, " (guixvis--profile-problem data))))
+       t))))
+
+(defun guixvis--profile-problem (data)
+  "Return the reason DATA gives for an unknown profile."
+  (let ((message (alist-get 'message (alist-get 'profile data))))
+    (if (stringp message) (guixvis--clean-text message t)
+      "the profile could not be read")))
 
 (defun guixvis--search-entry (item)
   "Validate a search ITEM and turn it into a table entry."
@@ -404,6 +505,7 @@ RET shows details, v opens a graph, s searches, g refreshes, w copies a command.
                                        (if (alist-get 'catalog item) "catalog" "private")
                                      "unknown"))
                          "name only")
+                       (guixvis--installed-column item)
                        (guixvis--clean-text (alist-get 'synopsis item) t)))))
 
 (defun guixvis--render-search (data)
@@ -418,6 +520,8 @@ RET shows details, v opens a graph, s searches, g refreshes, w copies a command.
   (dolist (key '(generation diagnostics_count))
     (when (and (assq key data) (not (natnump (alist-get key data))))
       (error "Invalid search response count from the local service")))
+  (when (and guixvis--installed-only (not (alist-get 'installed_only data)))
+    (error "The running service cannot filter installed packages; restart `guixvis web'"))
   (let ((entries (mapcar #'guixvis--search-entry (alist-get 'items data)))
         (selected (tabulated-list-get-id))
         (snapshot (alist-get 'snapshot data)))
@@ -440,10 +544,18 @@ RET shows details, v opens a graph, s searches, g refreshes, w copies a command.
       (when (eobp) (goto-char (point-min))))
     (tabulated-list-init-header)
     (setq mode-line-process
-          (format " [%d%s packages%s%s%s]" (length entries)
+          (format " [%d%s packages%s%s%s%s]" (length entries)
                   (if (alist-get 'capped data) "+" "")
                   (if (alist-get 'capped data) "; narrow the query" "")
-                  (if (null entries) "; No matches; press s to search again" "")
+                  (cond ((not guixvis--installed-only) "")
+                        ((alist-get 'known (alist-get 'profile data))
+                         "; installed only, i shows all")
+                        (t (concat "; Installed packages unknown: "
+                                   (guixvis--profile-problem data))))
+                  (if (and (null entries)
+                           (or (not guixvis--installed-only)
+                               (alist-get 'known (alist-get 'profile data))))
+                      "; No matches; press s to search again" "")
                   (if (and (assq 'complete data) (not (alist-get 'complete data)))
                       (format "; Incomplete index: %s extraction diagnostics"
                               (if (assq 'diagnostics_count data)
@@ -458,9 +570,18 @@ RET shows details, v opens a graph, s searches, g refreshes, w copies a command.
                (<= 1 guixvis-search-limit 500))
     (user-error "Set `guixvis-search-limit' between 1 and 500"))
   (guixvis--fetch
-   (format "search?q=%s&limit=%d" (url-hexify-string guixvis--query)
-           guixvis-search-limit)
+   (format "search?q=%s&limit=%d%s" (url-hexify-string guixvis--query)
+           guixvis-search-limit (if guixvis--installed-only "&installed=1" ""))
    #'guixvis--render-search))
+
+(defun guixvis-toggle-installed ()
+  "Switch the package list between installed packages and all packages.
+Only the default Guix profile is considered."
+  (interactive)
+  (unless (derived-mode-p 'guixvis-search-mode)
+    (user-error "Run `guixvis-search' first"))
+  (setq guixvis--installed-only (not guixvis--installed-only))
+  (guixvis--refresh-search))
 
 ;;;###autoload
 (defun guixvis-search (query)
@@ -567,6 +688,8 @@ and w copies a command."
     (when guixvis--package-id
       (insert (format "ID: %d · %s\n" guixvis--package-id
                       (if (alist-get 'catalog data) "catalog" "private dependency"))))
+    (when-let* ((installed (guixvis--installed-description data)))
+      (insert "Installed: " installed "\n"))
     (when (and (assq 'command_safe data) (not (alist-get 'command_safe data)))
       (insert "Private or ambiguous variant: a copied name/version command may select a different package.\n"))
     (when (and (assq 'complete data) (not (alist-get 'complete data)))

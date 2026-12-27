@@ -169,12 +169,10 @@ mod tests {
             .map(|p| p.join("sh"))
             .find(|p| p.is_file())
             .unwrap();
-        let shell = std::fs::canonicalize(shell).unwrap();
-        let (script, _guard) =
-            crate::indexer::write_private_script(&format!("#!{}\n{body}\n", shell.display()))
-                .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        capture(&script, &[], cancel, timeout)
+        // Let the shell read the script. Executing a file this process has just
+        // written fails with ETXTBSY when another test forks at the same time.
+        let (script, _guard) = crate::indexer::write_private_script(body).unwrap();
+        capture(&shell, &[script.as_os_str()], cancel, timeout)
     }
 
     #[test]

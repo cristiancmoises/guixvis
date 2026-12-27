@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -13,8 +13,12 @@ use crate::graph::{EdgeMode, GraphView, TUI_DEFAULT_DEPTH};
 use crate::graph_worker::GraphWorker;
 use crate::index::Index;
 use crate::indexer::{self, IndexEvent};
+use crate::installed::{ProfileReader, ProfileView};
 use crate::relations::{Direction, RelationSet, RelationWorker};
 use crate::search::{HighlightedHit, SearchWorker, DEBOUNCE};
+
+/// How often the default profile is checked for a new generation.
+const PROFILE_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMode {
@@ -183,6 +187,12 @@ pub struct App {
     pub edge_mode: EdgeMode,
     /// Whether hub labels are drawn in the graph tab.
     pub graph_labels: bool,
+    profile: ProfileReader,
+    /// The default profile matched against `index`; `None` before it loads.
+    pub profile_view: Option<Arc<ProfileView>>,
+    profile_checked: Instant,
+    /// Whether the package list shows installed packages only.
+    pub installed_only: bool,
 }
 
 impl App {
@@ -235,6 +245,10 @@ impl App {
             graph_dirty: true,
             edge_mode: EdgeMode::default(),
             graph_labels: true,
+            profile: ProfileReader::default_profile(),
+            profile_view: None,
+            profile_checked: Instant::now(),
+            installed_only: false,
         }
     }
 
@@ -346,6 +360,7 @@ impl App {
         self.mode = InputMode::Search;
         self.graph_anchor = None;
         self.graph_dirty = true;
+        self.refresh_profile();
         // Re-dispatch any pending query against the fresh index.
         self.dispatch_query(self.query.clone());
     }
@@ -388,6 +403,14 @@ impl App {
         self.tick = self.tick.wrapping_add(1);
         self.pump_relations();
         self.pump_graph();
+        // Returning to Overview repeats the query, so other tabs need no search.
+        if self.profile_checked.elapsed() >= PROFILE_INTERVAL
+            && self.refresh_profile()
+            && self.installed_only
+            && self.tab == Tab::Overview
+        {
+            self.dispatch_query(self.query.clone());
+        }
         if let Some(q) = self.pending_query.take() {
             if self.last_edit.elapsed() >= DEBOUNCE {
                 self.dispatch_query(q);
@@ -398,9 +421,45 @@ impl App {
     }
 
     fn dispatch_query(&mut self, query: String) {
+        // An unknown profile restricts to nothing; the list explains why.
+        let only = self.installed_only.then(|| {
+            self.profile_view
+                .as_ref()
+                .and_then(|view| view.installed_ids().cloned())
+                .unwrap_or_default()
+        });
         if let Some(search) = self.search.as_ref() {
-            self.requested_ticket = search.send(query);
+            self.requested_ticket = search.send_in(query, only);
         }
+    }
+
+    /// Match the profile against the current index. Returns true on a change.
+    fn refresh_profile(&mut self) -> bool {
+        self.profile_checked = Instant::now();
+        let Some(index) = self.index.as_ref() else {
+            return false;
+        };
+        let view = self.profile.view(index);
+        if self
+            .profile_view
+            .as_ref()
+            .is_some_and(|known| Arc::ptr_eq(known, &view))
+        {
+            return false;
+        }
+        self.profile_view = Some(view);
+        self.dirty = true;
+        true
+    }
+
+    fn toggle_installed_only(&mut self) {
+        self.installed_only = !self.installed_only;
+        self.refresh_profile();
+        self.cursor = 0;
+        self.scroll = 0;
+        self.reset_tree_positions();
+        self.dispatch_query(self.query.clone());
+        self.dirty = true;
     }
 
     /// Rebuild the index in the background (keeps current index usable).
@@ -1016,6 +1075,7 @@ impl App {
             KeyCode::Char('d') => self.switch_tab(Tab::Deps),
             KeyCode::Char('r') => self.switch_tab(Tab::RevDeps),
             KeyCode::Char('v') => self.switch_tab(Tab::Graph),
+            KeyCode::Char('i') if self.tab == Tab::Overview => self.toggle_installed_only(),
             KeyCode::Char('o') => {
                 self.open_homepage();
             }
@@ -1552,6 +1612,10 @@ mod search_tests {
             graph_dirty: false,
             edge_mode: EdgeMode::default(),
             graph_labels: true,
+            profile: ProfileReader::none(),
+            profile_view: None,
+            profile_checked: Instant::now(),
+            installed_only: false,
         }
     }
 
@@ -2016,5 +2080,173 @@ mod search_tests {
             app.switch_tab(tab);
             let _ = screen(&mut app, 12, 4);
         }
+    }
+
+    /// A profile directory for one test, removed on drop.
+    struct TestProfile(std::path::PathBuf);
+
+    impl TestProfile {
+        fn new(entries: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("guixvis-app-profile-{}-{n}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            let profile = TestProfile(dir);
+            profile.install(entries);
+            profile
+        }
+
+        fn install(&self, entries: &str) {
+            std::fs::write(
+                self.0.join("manifest"),
+                format!("(manifest (version 4) (packages ({entries})))"),
+            )
+            .unwrap();
+        }
+
+        fn app(&self) -> App {
+            let mut app = browse_app();
+            app.profile = ProfileReader::at(self.0.clone());
+            app.refresh_profile();
+            app
+        }
+    }
+
+    impl Drop for TestProfile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const EMACS: &str =
+        r#"("emacs" "30.2" "out" "/gnu/store/e") ("emacs" "30.2" "debug" "/gnu/store/d")"#;
+    const OLD_ZLIB: &str = r#"("zlib" "1.2" "out" "/gnu/store/z")"#;
+
+    fn result_names(app: &App) -> Vec<String> {
+        let index = app.index.as_ref().unwrap();
+        let mut names: Vec<_> = app
+            .results
+            .iter()
+            .map(|h| index.packages[h.hit.id as usize].name.to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn select(app: &mut App, name: &str) {
+        let id = app.index.as_ref().unwrap().names[name];
+        app.cursor = app.results.iter().position(|h| h.hit.id == id).unwrap();
+    }
+
+    #[test]
+    fn installed_only_toggles_in_navigation_and_keeps_the_query() {
+        let profile = TestProfile::new(&format!("{EMACS} {OLD_ZLIB}"));
+        let mut app = profile.app();
+        let all = app.results.len();
+        app.on_key(key(KeyCode::Char('i')));
+        wait_for_reply(&mut app);
+        assert!(app.installed_only);
+        assert_eq!(result_names(&app), ["emacs", "zlib"]);
+        // While searching, the same letter is text and the filter stays on.
+        type_text(&mut app, "zlib");
+        app.pending_query = None;
+        app.dispatch_query(app.query.clone());
+        wait_for_reply(&mut app);
+        assert_eq!(app.query, "zlib");
+        assert_eq!(result_names(&app), ["zlib"]);
+        app.on_key(key(KeyCode::Esc));
+        app.edit_active_query(QueryEdit::Clear);
+        app.pending_query = None;
+        app.on_key(key(KeyCode::Char('i')));
+        wait_for_reply(&mut app);
+        assert!(!app.installed_only);
+        assert_eq!(app.results.len(), all);
+    }
+
+    #[test]
+    fn installed_versions_and_outputs_are_shown() {
+        let profile = TestProfile::new(&format!("{EMACS} {OLD_ZLIB}"));
+        let mut app = profile.app();
+        for (name, row, detail) in [
+            ("emacs", "emacs 30.2 ✓ ", "Installed: 30.2 (out, debug)"),
+            ("zlib", "zlib 1.3 ✓1.2 ", "Installed: 1.2 (out)"),
+            ("gtk+", "gtk+ 4.14.0 ·", "Installed: no"),
+        ] {
+            select(&mut app, name);
+            let text = screen(&mut app, 140, 30).join("\n");
+            assert!(text.contains(row), "{name} row: {text}");
+            assert!(text.contains(detail), "{name} detail: {text}");
+        }
+        select(&mut app, "zlib");
+        assert!(screen(&mut app, 140, 30)
+            .join("\n")
+            .contains("the index has 1.3"));
+    }
+
+    #[test]
+    fn unknown_profile_is_never_shown_as_not_installed() {
+        let profile = TestProfile::new("");
+        std::fs::write(profile.0.join("manifest"), "(manifest").unwrap();
+        let mut app = profile.app();
+        select(&mut app, "emacs");
+        let text = screen(&mut app, 160, 30).join("\n");
+        assert!(text.contains("Installed: unknown"), "{text}");
+        assert!(!text.contains("Installed: no"));
+        app.on_key(key(KeyCode::Char('i')));
+        wait_for_reply(&mut app);
+        assert!(app.results.is_empty());
+        let text = screen(&mut app, 160, 30).join("\n");
+        assert!(text.contains("Installed packages are unknown"), "{text}");
+        assert!(!text.contains("guixvis-app-profile"), "path shown: {text}");
+    }
+
+    #[test]
+    fn a_changed_profile_updates_the_active_filter() {
+        let profile = TestProfile::new(EMACS);
+        let mut app = profile.app();
+        app.on_key(key(KeyCode::Char('i')));
+        wait_for_reply(&mut app);
+        assert_eq!(result_names(&app), ["emacs"]);
+        profile.install(OLD_ZLIB);
+        app.profile_checked = Instant::now() - PROFILE_INTERVAL;
+        app.dirty = false;
+        app.on_tick();
+        assert!(app.dirty, "a changed profile must redraw");
+        wait_for_reply(&mut app);
+        assert_eq!(result_names(&app), ["zlib"]);
+
+        let ticket = app.requested_ticket;
+        app.profile_checked = Instant::now() - PROFILE_INTERVAL;
+        app.on_tick();
+        assert_eq!(app.requested_ticket, ticket, "no change, no new search");
+    }
+
+    #[test]
+    fn a_profile_changed_behind_another_tab_updates_the_filter_on_return() {
+        let profile = TestProfile::new(EMACS);
+        let mut app = profile.app();
+        app.on_key(key(KeyCode::Char('i')));
+        wait_for_reply(&mut app);
+        app.switch_tab(Tab::Deps);
+        profile.install(OLD_ZLIB);
+        app.profile_checked = Instant::now() - PROFILE_INTERVAL;
+        app.on_tick();
+        app.switch_tab(Tab::Overview);
+        app.profile_checked = Instant::now() - PROFILE_INTERVAL;
+        app.on_tick();
+        wait_for_reply(&mut app);
+        assert_eq!(result_names(&app), ["zlib"]);
+    }
+
+    #[test]
+    fn empty_installed_results_explain_themselves() {
+        let profile = TestProfile::new("");
+        let mut app = profile.app();
+        app.on_key(key(KeyCode::Char('i')));
+        wait_for_reply(&mut app);
+        let text = screen(&mut app, 120, 24).join("\n");
+        assert!(text.contains("No installed package matches"), "{text}");
+        assert!(text.contains("installed only"), "{text}");
     }
 }

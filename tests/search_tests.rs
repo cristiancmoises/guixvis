@@ -302,3 +302,46 @@ fn stale_replies_are_dropped_by_ticket() {
     assert!(reply.ticket > t1);
     assert_eq!(reply.query, "solo");
 }
+
+#[test]
+fn restricted_search_filters_before_the_limit() {
+    let index = common::load_fixture();
+    let engine = guixvis::search::SearchEngine::new(&index);
+    let zlib = index.names["zlib"];
+    let minimal = index.names["emacs-minimal"];
+    let only: std::collections::HashSet<u32> = [zlib, minimal].into();
+    let ids = |query: &str, limit| -> Vec<u32> {
+        engine
+            .search_in(&index, query, limit, Some(&only))
+            .iter()
+            .map(|h| h.hit.id)
+            .collect()
+    };
+    // The best unrestricted hit is `emacs`, which the restriction removes.
+    assert_eq!(ids("emacs", 1), [minimal]);
+    assert_eq!(ids("", 10).len(), 2, "browsing is restricted too");
+    assert_eq!(ids("", 1), [zlib], "hub order is kept");
+    assert!(ids("gtk", 10).is_empty());
+    assert!(engine
+        .search_in(&index, "", 10, Some(&Default::default()))
+        .is_empty());
+    assert_eq!(
+        engine.search_in(&index, "emacs", 10, None).len(),
+        engine.search(&index, "emacs", 10).len()
+    );
+}
+
+#[test]
+fn worker_applies_the_restriction_of_the_newest_request() {
+    let index = std::sync::Arc::new(common::load_fixture());
+    let zlib = index.names["zlib"];
+    let worker = SearchWorker::spawn(std::sync::Arc::clone(&index));
+    worker.send(String::new());
+    let last = worker.send_in(String::new(), Some(std::sync::Arc::new([zlib].into())));
+    let reply = await_reply(&worker, last - 1);
+    assert_eq!(reply.ticket, last);
+    assert_eq!(
+        reply.hits.iter().map(|h| h.hit.id).collect::<Vec<_>>(),
+        [zlib]
+    );
+}

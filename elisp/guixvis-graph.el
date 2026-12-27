@@ -2,7 +2,7 @@
 
 ;; Copyright © 2026 Cristian Cezar Moisés <cristiancmoises@users.noreply.github.com>
 ;; SPDX-License-Identifier: GPL-3.0-or-later
-;; Version: 0.10.0
+;; Version: 0.11.0
 ;; Package-Requires: ((emacs "27.1"))
 
 ;;; Commentary:

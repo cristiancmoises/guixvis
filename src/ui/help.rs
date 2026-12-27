@@ -32,6 +32,7 @@ pub fn draw(f: &mut Frame, _app: &App, th: &Theme, area: Rect) {
         ("PgUp / PgDn", "page"),
         ("g / G", "top / bottom; g refocuses graph anchor"),
         ("Enter", "expand/collapse (trees) · follow (graph)"),
+        ("i", "installed packages only / all (Overview)"),
         ("d / r / v", "dependencies / reverse / graph"),
         ("h / l", "collapse / expand tree node (navigation)"),
         ("+ / −", "graph depth"),

@@ -361,3 +361,93 @@ test("invalid saved style falls back and full long package names remain in toolt
   assert.equal(a.state.detail.name, name);
   assert.equal(a.graph.engine.node(name).name, name);
 });
+
+const texts = (element) => [element.textContent, ...element.children.flatMap(texts)].filter(Boolean);
+const searchItem = (name, installed) => ({ name, version: "1.3", synopsis: "", deps: 0, dependents: 0, installed });
+const lastSearch = (a) => a.requests.filter((r) => r.url.includes("/search?")).at(-1);
+async function answer(a, request, body) {
+  request.resolve({ ok: true, json: async () => ({ items: [], profile: { known: true, entries: 2, unindexed: 0 }, ...body }) });
+  await a.flush();
+}
+
+test("package list marks installed versions and never presents an unknown state as absent", async () => {
+  const a = await app();
+  await a.respond("emacs");
+  a.element("view-btn").emit("click");
+  await answer(a, lastSearch(a), { items: [
+    searchItem("exact", { state: "installed", versions: [{ version: "1.3", outputs: ["out"] }] }),
+    searchItem("older", { state: "other-version", versions: [{ version: "1.2", outputs: ["out"] }] }),
+    searchItem("twins", { state: "ambiguous", versions: [{ version: "1.3", outputs: ["out"] }] }),
+    searchItem("absent", { state: "not-installed", versions: [] }),
+    searchItem("unknown", { state: "unknown", versions: [] }),
+    searchItem("legacy", undefined),
+  ] });
+  const marks = a.element("package-list").children.map((row) =>
+    texts(row).filter((text) => /install/i.test(text)));
+  assert.deepEqual(marks, [["Installed"], ["Installed 1.2"], ["Installed, variant unknown"], [], [], []]);
+});
+
+test("installed-only filter requests, explains and leaves suggestions unfiltered", async () => {
+  const a = await app();
+  await a.respond("emacs");
+  const filter = a.element("installed-only");
+  a.element("view-btn").emit("click");
+  assert.doesNotMatch(lastSearch(a).url, /installed=/);
+  await answer(a, lastSearch(a), {});
+
+  filter.checked = true;
+  filter.emit("change");
+  assert.match(lastSearch(a).url, /[?&]installed=1(&|$)/);
+  await answer(a, lastSearch(a), { installed_only: true, profile: { known: true, entries: 2, unindexed: 1 },
+    items: [searchItem("exact", { state: "installed", versions: [{ version: "1.3", outputs: ["out"] }] })] });
+  assert.match(a.element("browse-status").textContent, /^1 installed package\b/);
+  assert.match(a.element("browse-status").textContent, /1 more is not in this index/);
+
+  // The filter belongs to the package list; graph-view suggestions ignore it.
+  a.element("view-btn").emit("click");
+  a.element("view-btn").emit("click");
+  const count = a.requests.length;
+  assert.match(lastSearch(a).url, /installed=1/);
+  a.element("view-btn").emit("click");
+  a.element("search").value = "";
+  a.element("search").emit("focus");
+  assert.equal(a.element("results").hidden, true, "filtered rows must not become suggestions");
+  assert.equal(a.requests.length, count);
+});
+
+test("installed-only filter reports an unknown profile and an empty result differently", async () => {
+  const a = await app();
+  await a.respond("emacs");
+  a.element("installed-only").checked = true;
+  a.element("view-btn").emit("click");
+  await answer(a, lastSearch(a), { profile: { known: false, reason: "missing", message: "no default Guix profile found" } });
+  assert.equal(a.element("browse-status").textContent, "Installed packages are unknown: no default Guix profile found.");
+  a.element("installed-only").emit("change");
+  await answer(a, lastSearch(a), {});
+  assert.match(a.element("browse-status").textContent, /^No installed package matches/);
+});
+
+test("details state what is installed", async () => {
+  const cases = [
+    [{ state: "installed", versions: [{ version: "1.3", outputs: ["out", "debug"] }] }, "Installed: 1.3 (out, debug)"],
+    [{ state: "other-version", versions: [{ version: "1.2", outputs: ["out"] }] }, "Installed: 1.2 (out); the index has 1.3"],
+    [{ state: "ambiguous", versions: [{ version: "1.3", outputs: ["out"] }] },
+      "Installed: 1.3 (out); several variants match, the exact one is unknown"],
+    [{ state: "not-installed", versions: [] }, "Installed: no"],
+    [{ state: "unknown", versions: [] }, "Installed: unknown, the default profile cannot be read"],
+    [undefined, null],
+  ];
+  for (const [installed, expected] of cases) {
+    const a = await app();
+    for (const request of a.requests.filter((r) => r.url.includes("/emacs"))) {
+      const body = request.url.includes("/graph/")
+        ? { root: "emacs", dir: "deps", generation: 1, truncated: 0, nodes: [{ name: "emacs", degree: 1, depth: 0 }], edges: [] }
+        : { name: "emacs", version: "1.3", generation: 1, deps: [], dependents: [], module_neighbors: [], dependents_count: 0,
+          installed, profile: { known: false, message: "the default profile cannot be read" } };
+      request.resolve({ ok: true, json: async () => body });
+    }
+    await a.flush();
+    const line = texts(a.element("detail")).find((text) => text.startsWith("Installed:")) ?? null;
+    assert.equal(line, expected);
+  }
+});

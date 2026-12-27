@@ -839,3 +839,156 @@ async fn oversized_compression_response_is_an_explicit_error() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert!(json["error"].is_string());
 }
+
+/// A profile directory for one test, removed on drop.
+struct Profile(std::path::PathBuf);
+
+impl Profile {
+    fn new(entries: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("guixvis-web-profile-{}-{n}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let profile = Profile(dir);
+        profile.install(entries);
+        profile
+    }
+
+    fn install(&self, entries: &str) {
+        std::fs::write(
+            self.0.join("manifest"),
+            format!("(manifest (version 4) (packages ({entries})))"),
+        )
+        .unwrap();
+    }
+
+    fn app(&self) -> axum::Router {
+        router(AppState::with_index_and_profile(
+            load_fixture(),
+            self.0.clone(),
+        ))
+    }
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn fetch(app: &axum::Router, path: &str) -> serde_json::Value {
+    let res = app.clone().oneshot(get(path)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "{path}");
+    json_of(res).await
+}
+
+const EMACS_AND_OLD_ZLIB: &str = r#"("emacs" "30.2" "out" "/gnu/store/e") ("emacs" "30.2" "debug" "/gnu/store/d") ("zlib" "1.2" "out" "/gnu/store/z") ("gone" "1" "out" "/gnu/store/g")"#;
+
+#[tokio::test]
+async fn api_reports_installed_state_without_changing_existing_fields() {
+    let profile = Profile::new(EMACS_AND_OLD_ZLIB);
+    let app = profile.app();
+
+    let health = fetch(&app, "/api/v1/health").await;
+    assert_eq!(
+        health["profile"],
+        serde_json::json!({"known": true, "entries": 4, "unindexed": 1})
+    );
+
+    let detail = fetch(&app, "/api/v1/package/emacs").await;
+    assert_eq!(
+        detail["installed"],
+        serde_json::json!({
+            "state": "installed",
+            "versions": [{"version": "30.2", "outputs": ["out", "debug"]}],
+        })
+    );
+    let zlib = fetch(&app, "/api/v1/package/zlib").await;
+    assert_eq!(zlib["installed"]["state"], "other-version");
+    assert_eq!(zlib["installed"]["versions"][0]["version"], "1.2");
+
+    let all = fetch(&app, "/api/v1/search?q=").await;
+    assert_eq!(all["installed_only"], false);
+    assert_eq!(all["profile"]["known"], true);
+    for item in all["items"].as_array().unwrap() {
+        let expected = match item["name"].as_str().unwrap() {
+            "emacs" => "installed",
+            "zlib" => "other-version",
+            _ => "not-installed",
+        };
+        assert_eq!(item["installed"]["state"], expected, "{}", item["name"]);
+    }
+}
+
+#[tokio::test]
+async fn installed_filter_restricts_search_and_validates_its_value() {
+    let profile = Profile::new(EMACS_AND_OLD_ZLIB);
+    let app = profile.app();
+    let names = |value: &serde_json::Value| -> Vec<String> {
+        let mut names: Vec<_> = value["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["name"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    let body = fetch(&app, "/api/v1/search?q=&installed=1").await;
+    assert_eq!(body["installed_only"], true);
+    assert_eq!(names(&body), ["emacs", "zlib"]);
+    let capped = fetch(&app, "/api/v1/search?q=&installed=true&limit=1").await;
+    assert_eq!(capped["items"].as_array().unwrap().len(), 1);
+    assert_eq!(capped["capped"], true);
+    assert!(names(&fetch(&app, "/api/v1/search?q=&installed=0").await).len() > 2);
+    for bad in ["yes", "", "2"] {
+        let res = app
+            .clone()
+            .oneshot(get(&format!("/api/v1/search?q=&installed={bad}")))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "installed={bad}");
+    }
+}
+
+#[tokio::test]
+async fn profile_changes_appear_on_the_next_request() {
+    let profile = Profile::new(EMACS_AND_OLD_ZLIB);
+    let app = profile.app();
+    assert_eq!(
+        fetch(&app, "/api/v1/package/gtk+").await["installed"]["state"],
+        "not-installed"
+    );
+    profile.install(r#"("gtk+" "4.14.0" "out" "/gnu/store/gtk")"#);
+    assert_eq!(
+        fetch(&app, "/api/v1/package/gtk+").await["installed"]["state"],
+        "installed"
+    );
+}
+
+#[tokio::test]
+async fn unknown_profile_is_explicit_and_leaks_no_path() {
+    let profile = Profile::new("");
+    std::fs::remove_file(profile.0.join("manifest")).unwrap();
+    let app = profile.app();
+    let expected = serde_json::json!({
+        "known": false, "reason": "missing", "message": "no default Guix profile found"
+    });
+    assert_eq!(fetch(&app, "/api/v1/health").await["profile"], expected);
+    let search = fetch(&app, "/api/v1/search?q=emacs&installed=1").await;
+    assert_eq!(search["profile"], expected);
+    assert!(search["items"].as_array().unwrap().is_empty());
+    let detail = fetch(&app, "/api/v1/package/emacs").await;
+    assert_eq!(detail["installed"]["state"], "unknown");
+
+    std::fs::write(profile.0.join("manifest"), "(manifest").unwrap();
+    for path in ["health", "search?q=emacs", "package/emacs"] {
+        let body = fetch(&app, &format!("/api/v1/{path}")).await.to_string();
+        assert!(!body.contains("guixvis-web-profile"), "{path}: {body}");
+    }
+    assert_eq!(
+        fetch(&app, "/api/v1/health").await["profile"]["reason"],
+        "malformed"
+    );
+}

@@ -14,6 +14,7 @@ pub mod graph_worker;
 pub mod guix_env;
 pub mod index;
 pub mod indexer;
+pub mod installed;
 pub mod model;
 mod process;
 pub mod relations;

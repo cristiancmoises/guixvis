@@ -39,13 +39,19 @@ Origin verification covers the selected launcher, system, and channel commits;
 unverifiable or mutable local-module origins are labeled accordingly. This is
 cache provenance, not a security audit of the channels themselves.
 
+Installed state is read from the default profile's manifest. The reader parses
+the file as data and never evaluates it. It accepts only a regular file, does not
+block on a FIFO, and limits file size and nesting depth. Any error makes the
+installed state unknown. The installed fields in the API contain package names,
+versions and outputs, not the profile's path or its store items.
+
 ## Limits
 
 There is no login or protection from a process already running as your user.
 Do not expose the service through a public reverse proxy or bind it through
 a tunnel for untrusted users. Loopback checks are not a replacement for
 authentication on a shared network service. Local package metadata may reveal
-which channels you use.
+which channels you use and which packages your default profile contains.
 
 The Emacs client is restricted to loopback service addresses. It uses bundled
 HTTP and JSON libraries, validates copied commands, and keeps package actions
@@ -63,8 +69,10 @@ Graph versions are limited to 512 characters, preventing repeated edge
 labels from amplifying a large metadata string. Local graph filters are
 limited to 200 characters.
 
-The client's 8 MiB response check happens after HTTP retrieval, before JSON
-parsing. It is not a streaming download memory limit. Emacs' JSON decoder
+The client stops reading a response once it passes 8 MiB, closes the connection
+and reports the error. The check runs after each chunk Emacs receives, so the
+buffer can exceed the limit by one chunk. The client requests uncompressed
+responses and refuses compressed ones. Emacs' JSON decoder
 maps both JSON `false` and `null` to nil; metadata validation therefore cannot
 distinguish those two values. These safeguards do not make an untrusted local
 service safe in every respect.

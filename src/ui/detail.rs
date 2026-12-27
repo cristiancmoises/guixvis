@@ -8,6 +8,7 @@ use ratatui::Frame;
 
 use crate::app::App;
 use crate::index::Package;
+use crate::installed::InstalledState;
 use crate::theme::Theme;
 
 pub fn draw(f: &mut Frame, app: &App, th: &Theme, area: Rect) {
@@ -61,6 +62,12 @@ pub fn draw(f: &mut Frame, app: &App, th: &Theme, area: Rect) {
             "private variant"
         }
     )));
+    if let Some(text) = installed_text(app, pkg) {
+        lines.push(Line::from(vec![
+            Span::styled("Installed: ", Style::default().fg(th.muted)),
+            Span::styled(text, Style::default().fg(th.accent2)),
+        ]));
+    }
     lines.push(Line::raw(""));
 
     if let Some(index) = &app.index {
@@ -175,6 +182,30 @@ pub fn draw(f: &mut Frame, app: &App, th: &Theme, area: Rect) {
     )));
 
     f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn installed_text(app: &App, pkg: &Package) -> Option<String> {
+    let view = app.profile_view.as_ref()?;
+    let versions = view
+        .versions(pkg)
+        .iter()
+        .map(|v| format!("{} ({})", v.version, v.outputs.join(", ")))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    Some(match view.state(pkg) {
+        InstalledState::Unknown => match view.error() {
+            Some(error) => format!("unknown, {}", error.message()),
+            None => "unknown".into(),
+        },
+        InstalledState::NotInstalled => "no".into(),
+        InstalledState::Installed => versions,
+        InstalledState::OtherVersion => {
+            format!("{versions}; the index has {}", pkg.version)
+        }
+        InstalledState::Ambiguous => {
+            format!("{versions}; several variants match, the exact one is unknown")
+        }
+    })
 }
 
 fn dep_counts(app: &App, pkg: &Package) -> (usize, usize, usize, usize) {

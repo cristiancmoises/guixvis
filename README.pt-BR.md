@@ -7,12 +7,11 @@ pacvis do Arch: pesquise **qualquer** pacote, veja tudo que está
 100% pelo teclado.
 
 [English](README.md) · [Guia de uso](docs/usage.md) ·
-[Mudanças na versão 0.10.0](docs/releases/0.10.0.md) · [Segurança](SECURITY.md)
+[Mudanças na versão 0.11.0](docs/releases/0.11.0.md) · [Segurança](SECURITY.md)
 
-A versão 0.10.0 traz a navegação de grafos para dentro do Emacs. A pesquisa
-distingue melhor as variantes de mesmo nome e não deixa uma resposta antiga
-substituir a visão atual. Dá para seguir dependências ou dependentes, filtrar
-o grafo e voltar ao pacote anterior sem sair do editor.
+A versão 0.11.0 mostra quais pacotes você já tem. O terminal, o navegador e o
+Emacs marcam o que está no seu perfil Guix padrão, mostram a versão e as saídas
+instaladas e podem listar só os pacotes instalados.
 
 ## Uma nota do autor
 
@@ -28,6 +27,9 @@ mudar o que não te agradar.
 
 - Busca global por nome e sinopse, com ranking fuzzy e vários termos.
 - Detalhes do pacote, licenças, página e localização no código do Guix.
+- Pacotes instalados: marcas, versões, saídas e um filtro, lidos do seu perfil
+  Guix padrão. Se o perfil não puder ser lido, o Guixvis avisa em vez de dizer
+  que o pacote não está instalado.
 - Árvores de dependências e dependências reversas, com filtros locais por
   nome e versão sobre todos os objetos alcançáveis.
 - Inputs comuns (`I`), propagados (`P`) e nativos (`N`), sem juntar
@@ -42,9 +44,10 @@ mudar o que não te agradar.
 
 ## Capturas de tela
 
-Capturas da candidata 0.10.0 rodando localmente, usando o índice real do Guix.
+As listas de pacotes são da candidata 0.11.0, com o índice real do Guix e um
+perfil de exemplo. Os grafos são da 0.10.0; essas telas não mudaram.
 
-![Guixvis 0.10: busca no terminal e detalhes do pacote](assets/guixvis-tui-overview-0.10.0.png)
+![Guixvis 0.11: lista de pacotes instalados no terminal](assets/guixvis-tui-installed-0.11.0.png)
 
 ![Guixvis 0.10: grafo de um nível ao lado da lista de pacotes](assets/guixvis-tui-graph-0.10.0.png)
 
@@ -64,7 +67,8 @@ e não sai do site. O layout se adapta a celulares.
 
 Clique em **Packages** para manter os resultados na tela, com versão,
 sinopse, licença e contagens de dependências. A lista mostra até 100
-resultados ordenados; refine a busca quando atingir esse limite. O botão
+resultados ordenados; refine a busca quando atingir esse limite. Marque
+**Installed only** para listar o que está no seu perfil Guix padrão. O botão
 **Graph** volta ao grafo. Nos detalhes, os comandos Guix ficam disponíveis
 para revisão e cópia.
 
@@ -75,6 +79,8 @@ necessário. Passe o mouse sobre um nó ou selecione-o pelo teclado para
 inspecioná-lo. Arraste com o botão principal para mover um nó, arraste o fundo
 para deslocar o grafo, use a roda para ampliar ou faça pinça na tela sensível
 ao toque. Esses gestos não abrem outro pacote.
+
+![Guixvis 0.11: lista de pacotes instalados na web](assets/guixvis-web-installed-0.11.0.png)
 
 ![Guixvis 0.10: grafo web com bolhas](assets/guixvis-web-bubbles-0.10.0.png)
 
@@ -146,15 +152,15 @@ Depois da publicação, baixe o arquivo e `SHA256SUMS` na
 
 ```sh
 sha256sum -c SHA256SUMS
-zupt test    guixvis-0.10.0.zupt    # verifica a integridade do arquivo
-zupt list    guixvis-0.10.0.zupt    # confira os caminhos antes de extrair
-zupt extract guixvis-0.10.0.zupt    # cria ./guixvis-0.10.0/
+zupt test    guixvis-0.11.0.zupt    # verifica a integridade do arquivo
+zupt list    guixvis-0.11.0.zupt    # confira os caminhos antes de extrair
+zupt extract guixvis-0.11.0.zupt    # cria ./guixvis-0.11.0/
 ```
 
 Depois é compilar normalmente:
 
 ```sh
-cd guixvis-0.10.0
+cd guixvis-0.11.0
 cargo build --locked --release --features web
 ```
 
@@ -175,7 +181,8 @@ o editor. `M-x guixvis-package` abre um pacote pelo nome. Use `RET` para os
 detalhes ou `v` para o grafo nativo. Nele, `RET` segue um pacote, `l` volta,
 `d` alterna dependências/dependentes, `+`/`-` mudam a profundidade e `/`
 filtra os nós exibidos. `g` atualiza, `s` pesquisa o catálogo e `w` copia um
-comando Guix. Os comandos de pacote nunca rodam automaticamente.
+comando Guix. Na tabela de resultados, `i` alterna entre os pacotes instalados
+e todos os pacotes. Os comandos de pacote nunca rodam automaticamente.
 
 ```elisp
 ;; Perfil Guix padrão; no checkout dos fontes, use o diretório elisp.
@@ -189,7 +196,7 @@ comando Guix. Os comandos de pacote nunca rodam automaticamente.
 o processo quando ele já está rodando. Configure `guixvis-web-url` se usar
 outra porta local. O [guia de uso](docs/usage.md#emacs) detalha as opções.
 
-![Guixvis 0.10: pesquisa nativa do Emacs com variantes](assets/guixvis-emacs-search-0.10.0.png)
+![Guixvis 0.11: tabela de pacotes instalados no Emacs](assets/guixvis-emacs-installed-0.11.0.png)
 
 ![Guixvis 0.10: grafo de dependências nativo do Emacs](assets/guixvis-emacs-graph-0.10.0.png)
 
@@ -223,6 +230,7 @@ sem abrir um pacote nem apagar o texto.
 | `F1` / `Ctrl+C` | ajuda / sair nos dois modos |
 | `/` | entrar em Search |
 | `1`–`4`, `d` / `r` / `v` | escolher aba em Navigate |
+| `i` | só instalados / todos os pacotes, na Overview em Navigate |
 | `Enter` | expandir árvore ou seguir nó em Navigate |
 | `Esc` | em Navigate: limpar o filtro; depois, voltar pelo histórico do grafo |
 | `+` / `−` | profundidade do grafo, de 1 a 8, em Navigate |
@@ -273,6 +281,10 @@ resolvê-los pode remover extensões de canais. A origem registra esse caminho,
 o sistema e os nomes/commits de todos os canais. Se não for possível verificá-la,
 ou se `GUIX_PACKAGE_PATH` carregar módulos locais mutáveis, a interface avisa.
 IDs de pacotes só têm significado junto com o token do snapshot.
+
+O estado de instalação vem do manifesto de `~/.guix-profile`, comparado por nome
+e versão. Ele é lido à parte do índice e nunca vai para o cache. O perfil do
+sistema, o Guix Home e outros perfis não entram.
 
 ## Lendo o grafo
 
@@ -359,6 +371,7 @@ cargo test --test live_guix_tests -- --ignored   # testes reais contra o Guix
 Estrutura: `src/index.rs` (índice em memória + BFS), `src/search.rs` (busca
 fuzzy com nucleo), `src/indexer.rs` (subprocesso `guix repl`),
 `src/cache.rs` (snapshot binário), `src/graph.rs` (extração do grafo + layout),
+`src/installed.rs` (leitura do perfil padrão),
 `src/app.rs` (estado + teclas), `src/ui/*` (renderização),
 `data/guix-index.scm` (indexador Guile).
 

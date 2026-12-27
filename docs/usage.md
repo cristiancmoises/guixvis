@@ -2,8 +2,8 @@
 
 Guixvis reads the packages defined by your current Guix channels. It helps you
 find a package, inspect its inputs, and understand what depends on it. The
-index describes available packages; it does not track what is installed in
-each of your profiles.
+index describes available packages. Guixvis also marks the ones installed in
+your default profile; it does not track your other profiles.
 
 ## Start with a package
 
@@ -90,6 +90,32 @@ The local HTTP API accepts bodyless requests. If four expensive requests are
 already running, another search, detail or graph request returns HTTP 503.
 Wait for the current work to finish and retry. Health checks remain available.
 
+## See what is installed
+
+Guixvis reads the manifest of `~/.guix-profile` and compares names and versions
+with the index. It does not run a Guix command for this, and it only reads.
+
+| Terminal | Browser | Emacs | Meaning |
+| --- | --- | --- | --- |
+| `✓` | Installed | yes | This name and version are installed |
+| `✓1.2` | Installed 1.2 | 1.2 | A different version is installed |
+| `✓?` | Installed, variant unknown | yes, variant? | Several packages share this name and version |
+
+To list installed packages only, press `i` on Overview in Navigate mode, tick
+**Installed only** in the browser's Packages view, or press `i` in the Emacs
+results. The query still applies. One name can take several rows when the index
+has several versions of it. Private variants are listed only when no catalog
+package has that name.
+
+Package details list the installed versions with their outputs. Changes to the
+profile appear within about two seconds in the terminal, and on the next search
+or refresh elsewhere. Profile entries that the index does not contain, for
+example from a channel you removed, are counted beside the filter in the browser.
+
+If the profile is missing, unreadable or malformed, the state is **unknown** and
+Guixvis gives the reason. The system profile, Guix Home, other profiles and
+`guix shell` environments are not read.
+
 ## Use the package
 
 The browser detail pane has previews and copy buttons for four commands:
@@ -171,6 +197,7 @@ still building or that the service is busy; wait and refresh.
 | `RET` | Open the package at point | Follow the package button at point |
 | `v` | Graph the exact package at point | Graph the current/related package |
 | `s` | Search again | Start a search |
+| `i` | Installed packages only / all packages | |
 | `g` | Refresh results | Refresh details |
 | `w` | Choose a command to copy | Choose a command to copy |
 | `b` | Open the browser | Open the browser |
@@ -263,6 +290,10 @@ Name-only requests are retained for compatibility.
 
 The API returns JSON errors: 400 for malformed references, 404 for a missing
 ID, 409 for an expired snapshot, and 503 while no index is available.
+Search results and package details carry `installed`, with a `state` of
+`installed`, `other-version`, `ambiguous`, `not-installed` or `unknown` and the
+installed `versions`. `/api/v1/search?installed=1` returns installed packages
+only. `profile` says whether the default profile could be read, and why not.
 Responses include completeness and diagnostic counts; health also reports
 origin verification. A snapshot token survives a cache reload but changes
 when the indexed content or origin changes.
@@ -278,6 +309,8 @@ modules or failed origin probes are shown as unverified, not assumed fresh.
   duration depends on whether Guile's package modules are already compiled.
 - **Emacs cannot connect:** check that `guixvis web` is running with the web
   feature enabled, then compare the port with `guixvis-web-url`.
+- **An installed package is not marked:** only the default profile is read. If
+  the state is unknown, the message names the problem with that profile.
 - **A package is missing:** check your Guix channels and refine the query;
   capped results do not include every match. Restart after `guix pull`.
 - **The graph omits packages:** depth and node limits keep it usable. Follow a

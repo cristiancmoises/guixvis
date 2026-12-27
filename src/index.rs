@@ -14,7 +14,7 @@ pub use crate::model::SCHEMA_VERSION as INDEX_SCHEMA_VERSION;
 pub const SYN_LIMIT: usize = 200;
 
 /// Terminal-safe metadata; multiline descriptions may retain line breaks/tabs.
-fn clean_text(text: &str, multiline: bool) -> String {
+pub(crate) fn clean_text(text: &str, multiline: bool) -> String {
     text.chars()
         .map(|c| {
             if c.is_control() && !(multiline && matches!(c, '\n' | '\t')) {

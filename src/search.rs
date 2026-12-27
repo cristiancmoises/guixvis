@@ -5,7 +5,7 @@
 //! single-slot, ticket-stamped mailbox. Highlight ranges are precomputed for
 //! the displayed prefix of hits, in *character* offsets.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
@@ -64,12 +64,26 @@ impl SearchEngine {
 
     /// Ranked search with highlight ranges; `limit` caps the result list.
     pub fn search(&self, index: &Index, query: &str, limit: usize) -> Vec<HighlightedHit> {
-        scan(index, &self.hay, query, limit)
+        self.search_in(index, query, limit, None)
+    }
+
+    /// Like [`search`](Self::search), considering only the packages in `only`.
+    pub fn search_in(
+        &self,
+        index: &Index,
+        query: &str,
+        limit: usize,
+        only: Option<&HashSet<u32>>,
+    ) -> Vec<HighlightedHit> {
+        scan(index, &self.hay, query, limit, only)
     }
 }
 
+/// Ticket, query and optional restriction to a set of package ids.
+type Request = (u64, String, Option<Arc<HashSet<u32>>>);
+
 pub struct SearchWorker {
-    req_tx: Option<mpsc::Sender<(u64, String)>>,
+    req_tx: Option<mpsc::Sender<Request>>,
     reply: Arc<Mutex<Option<SearchReply>>>,
     ticket: Arc<AtomicU64>,
     handle: Option<JoinHandle<()>>,
@@ -79,7 +93,7 @@ impl SearchWorker {
     /// Spawn the worker for an index. Haystacks are built on the worker
     /// thread so the caller never blocks on it.
     pub fn spawn(index: Arc<Index>) -> Self {
-        let (req_tx, req_rx) = mpsc::channel::<(u64, String)>();
+        let (req_tx, req_rx) = mpsc::channel::<Request>();
         let reply: Arc<Mutex<Option<SearchReply>>> = Arc::new(Mutex::new(None));
         let ticket: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
         let reply2 = Arc::clone(&reply);
@@ -98,10 +112,15 @@ impl SearchWorker {
     /// Dispatch a query; returns its ticket. The worker processes the most
     /// recent request (latest-wins) and stamps the reply with that ticket.
     pub fn send(&self, query: String) -> u64 {
+        self.send_in(query, None)
+    }
+
+    /// Like [`send`](Self::send), considering only the packages in `only`.
+    pub fn send_in(&self, query: String, only: Option<Arc<HashSet<u32>>>) -> u64 {
         let ticket = self.ticket.fetch_add(1, Ordering::Relaxed) + 1;
         // Invariant: send() is only called while the worker exists.
         if let Some(tx) = self.req_tx.as_ref() {
-            let _ = tx.send((ticket, query));
+            let _ = tx.send((ticket, query, only));
         }
         ticket
     }
@@ -228,16 +247,16 @@ fn chunk_ranges(len: usize, threads: usize) -> Vec<(usize, usize)> {
 
 fn worker_loop(
     index: Arc<Index>,
-    req_rx: mpsc::Receiver<(u64, String)>,
+    req_rx: mpsc::Receiver<Request>,
     reply: Arc<Mutex<Option<SearchReply>>>,
 ) {
     let engine = SearchEngine::new(&index);
-    while let Ok((mut ticket, mut query)) = req_rx.recv() {
+    while let Ok((mut ticket, mut query, mut only)) = req_rx.recv() {
         // Latest-wins: drain any newer requests that arrived meanwhile.
         while let Ok(newer) = req_rx.try_recv() {
-            (ticket, query) = newer;
+            (ticket, query, only) = newer;
         }
-        let hits = engine.search(&index, &query, RESULT_CAP);
+        let hits = engine.search_in(&index, &query, RESULT_CAP, only.as_deref());
         let mut out = reply.lock().expect("reply mutex poisoned");
         *out = Some(SearchReply {
             ticket,
@@ -247,7 +266,14 @@ fn worker_loop(
     }
 }
 
-fn scan(index: &Index, hay: &Haystacks, query: &str, limit: usize) -> Vec<HighlightedHit> {
+fn scan(
+    index: &Index,
+    hay: &Haystacks,
+    query: &str,
+    limit: usize,
+    only: Option<&HashSet<u32>>,
+) -> Vec<HighlightedHit> {
+    let allowed = |id: u32| only.is_none_or(|ids| ids.contains(&id));
     if limit == 0 || index.is_empty() {
         return Vec::new();
     }
@@ -256,6 +282,7 @@ fn scan(index: &Index, hay: &Haystacks, query: &str, limit: usize) -> Vec<Highli
         return hay
             .by_hub
             .iter()
+            .filter(|id| allowed(**id))
             .take(limit)
             .map(|id| HighlightedHit {
                 hit: SearchHit {
@@ -315,6 +342,9 @@ fn scan(index: &Index, hay: &Haystacks, query: &str, limit: usize) -> Vec<Highli
         let mut matcher = Matcher::new(Config::DEFAULT);
         let mut local: Vec<SearchHit> = Vec::new();
         'candidates: for i in start..end {
+            if !allowed(i as u32) {
+                continue;
+            }
             if hay.ascii[i] {
                 for b in &rarest {
                     if !hay.lower[i].as_bytes().contains(b) {

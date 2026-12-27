@@ -416,6 +416,24 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); o
 .browse-heading { margin-bottom: 16px; }
 .browse-heading h1 { font-size: 22px; margin: 0 0 4px; }
 #browse-status { color: var(--muted); font-size: 13px; margin: 0; }
+.installed-only {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  margin-top: 4px;
+  font-size: 14px;
+  cursor: pointer;
+}
+.installed-only input { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
+.r-inst {
+  color: var(--accent);
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  padding: 0 8px;
+  font-size: 12px;
+  white-space: nowrap;
+}
 #package-list { padding: 0; margin: 0; list-style: none; }
 #package-list li + li { margin-top: 8px; }
 #package-list button {

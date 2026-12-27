@@ -599,5 +599,174 @@
         (when (process-live-p client) (delete-process client)))
       (when (process-live-p server) (delete-process server)))))
 
+(ert-deftest guixvis-http-rejects-an-oversized-finished-response ()
+  ;; Data can arrive before the download check is attached to the buffer.
+  (with-temp-buffer
+    (insert "HTTP/1.1 200 OK\r\n\r\n")
+    (setq-local url-http-response-status 200
+                url-http-end-of-headers (point-marker))
+    (insert "[\"" (make-string 200 ?a) "\"]")
+    (let ((guixvis--response-limit 100))
+      (should (string-match-p "too large"
+                              (error-message-string
+                               (should-error (guixvis--response-data nil))))))
+    (should (guixvis--response-data nil))))
+
+(defun guixvis-test--stream (header chunks limit)
+  "Request an unfinished response and return (RESULT FAILURE BUFFER-LIVE).
+The fixture sends HEADER and CHUNKS of 32 KiB but never closes the
+connection, so only the client can end the exchange.  LIMIT is the client's
+response limit."
+  (let ((server nil) (connections nil) (request nil)
+        (result nil) (failure nil) (sent-request nil))
+    (unwind-protect
+        (progn
+          (setq server
+                (make-network-process
+                 :name "guixvis-stream-fixture" :server t :host "127.0.0.1"
+                 :service t :noquery t :coding 'binary
+                 :log (lambda (_server client _message) (push client connections))
+                 :filter
+                 (lambda (client chunk)
+                   (let ((input (concat (process-get client 'input) chunk)))
+                     (process-put client 'input input)
+                     (when (and (string-match-p "\r\n\r\n" input)
+                                (not (process-get client 'sent)))
+                       (process-put client 'sent t)
+                       (setq sent-request (downcase input))
+                       (process-send-string client header)
+                       (dotimes (_ chunks)
+                         (when (process-live-p client)
+                           (ignore-errors
+                             (process-send-string client (make-string 32768 ?a))))))))))
+          (let ((guixvis-web-url (format "http://127.0.0.1:%d"
+                                         (process-contact server :service)))
+                (guixvis-request-timeout 3)
+                (guixvis--response-limit limit)
+                (deadline (+ (float-time) 4)))
+            (setq request (guixvis--request "search"
+                                            (lambda (data) (setq result (list data)))
+                                            (lambda (text) (push text failure))))
+            (while (and (not result) (not failure) (< (float-time) deadline))
+              (accept-process-output nil 0.01))
+            ;; Give any late duplicate callback a chance to run.
+            (accept-process-output nil 0.05)
+            (should (string-match-p "accept-encoding: identity" sent-request))
+            (list result failure
+                  (buffer-live-p (guixvis--request-state-buffer request)))))
+      (guixvis--dispose-request request)
+      (dolist (client connections)
+        (when (process-live-p client) (delete-process client)))
+      (when (process-live-p server) (delete-process server)))))
+
+(ert-deftest guixvis-http-stops-an-oversized-response-while-downloading ()
+  (dolist (header '("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\n\r\n"))
+    (pcase-let ((`(,result ,failure ,live) (guixvis-test--stream header 16 65536)))
+      (should-not result)
+      (should (= (length failure) 1))
+      (should (string-match-p "too large" (car failure)))
+      (should-not live))))
+
+(ert-deftest guixvis-http-refuses-compressed-responses ()
+  ;; Emacs would inflate them after the download limit was already checked.
+  (pcase-let ((`(,result ,failure ,live)
+               (guixvis-test--stream
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n" 1 1048576)))
+    (should-not result)
+    (should (= (length failure) 1))
+    (should (string-match-p "compressed" (car failure)))
+    (should-not live)))
+
+(defun guixvis-test--installed (state &rest versions)
+  "Return an installed field with STATE and VERSIONS of (VERSION OUTPUT...)."
+  `(installed (state . ,state)
+              (versions . ,(mapcar (lambda (v) `((version . ,(car v)) (outputs . ,(cdr v))))
+                                   versions))))
+
+(ert-deftest guixvis-search-shows-installed-state ()
+  (with-temp-buffer
+    (guixvis-search-mode)
+    (guixvis--render-search
+     `((profile (known . t) (entries . 2) (unindexed . 0))
+       (items . (,(append (guixvis-test--item "exact")
+                          (list (guixvis-test--installed "installed" '("1.0" "out"))))
+                 ,(append (guixvis-test--item "older")
+                          (list (guixvis-test--installed "other-version" '("0.9" "out"))))
+                 ,(append (guixvis-test--item "twins")
+                          (list (guixvis-test--installed "ambiguous" '("1.0" "out"))))
+                 ,(append (guixvis-test--item "absent")
+                          (list (guixvis-test--installed "not-installed")))
+                 ,(append (guixvis-test--item "unknown")
+                          (list (guixvis-test--installed "unknown")))
+                 ,(guixvis-test--item "legacy")))))
+    (should (equal (mapcar (lambda (entry) (aref (cadr entry) 5)) tabulated-list-entries)
+                   '("yes" "0.9" "yes, variant?" "no" "unknown" "")))
+    (should (equal (car (aref tabulated-list-format 5)) "Installed"))))
+
+(ert-deftest guixvis-search-rejects-malformed-installed-state ()
+  (dolist (installed '((installed . "yes")
+                       (installed (state . "maybe") (versions))
+                       (installed (state . "installed") (versions . "1.0"))
+                       (installed (state . "installed")
+                                  (versions ((version . 1) (outputs "out"))))
+                       (installed (state . "installed")
+                                  (versions ((version . "1") (outputs . "out"))))))
+    (with-temp-buffer
+      (guixvis-search-mode)
+      (should-error (guixvis--render-search
+                     `((items . (,(append (guixvis-test--item "emacs") (list installed))))))))))
+
+(ert-deftest guixvis-installed-filter-toggles-and-refreshes ()
+  (guixvis-test--with-http
+    (with-temp-buffer
+      (guixvis-search-mode)
+      (setq guixvis--query "emacs")
+      (should (eq (lookup-key guixvis-search-mode-map (kbd "i")) 'guixvis-toggle-installed))
+      (guixvis-toggle-installed)
+      (should (string-match-p "[?&]installed=1\\'" (aref (car requests) 0)))
+      (guixvis-test--respond (car requests) 200
+                             `((installed_only . t) (profile (known . t) (entries . 1) (unindexed . 0))
+                               (items . [,(guixvis-test--item "emacs")])))
+      (should (= (length tabulated-list-entries) 1))
+      (should (string-match-p "installed only" mode-line-process))
+      (guixvis-toggle-installed)
+      (should-not (string-match-p "installed" (aref (car requests) 0))))))
+
+(ert-deftest guixvis-installed-filter-explains-unknown-profile-and-old-service ()
+  (with-temp-buffer
+    (guixvis-search-mode)
+    (setq guixvis--installed-only t)
+    (guixvis--render-search
+     '((installed_only . t) (items)
+       (profile (known) (reason . "missing") (message . "no default Guix profile found"))))
+    (should (string-match-p "Installed packages unknown: no default Guix profile found"
+                            mode-line-process))
+    (should-not (string-match-p "No matches" mode-line-process))
+    ;; Guixvis 0.10 ignores the filter and would list every package.
+    (should-error (guixvis--render-search `((items . (,(guixvis-test--item "emacs"))))))))
+
+(ert-deftest guixvis-details-state-what-is-installed ()
+  (dolist (case `((,(guixvis-test--installed "installed" '("1.3" "out" "debug"))
+                   "Installed: 1.3 (out, debug)\n")
+                  (,(guixvis-test--installed "other-version" '("1.2" "out"))
+                   "Installed: 1.2 (out); the index has 1.3\n")
+                  (,(guixvis-test--installed "ambiguous" '("1.3" "out"))
+                   "Installed: 1.3 (out); several variants match, the exact one is unknown\n")
+                  (,(guixvis-test--installed "not-installed") "Installed: no\n")
+                  (,(guixvis-test--installed "unknown")
+                   "Installed: unknown, the default profile cannot be read\n")
+                  (nil nil)))
+    (with-temp-buffer
+      (guixvis-package-mode)
+      (setq guixvis--package-name "zlib")
+      (guixvis--render-package
+       (append '((name . "zlib") (version . "1.3") (synopsis . "Compression")
+                 (profile (known) (message . "the default profile cannot be read")))
+               (and (car case) (list (car case)))))
+      (if (cadr case)
+          (should (string-match-p (regexp-quote (cadr case)) (buffer-string)))
+        (should-not (string-match-p "Installed" (buffer-string)))))))
+
 (provide 'guixvis-tests)
 ;;; guixvis-tests.el ends here
